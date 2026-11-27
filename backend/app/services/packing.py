@@ -48,3 +48,36 @@ class PackingService(BaseModuleService):
             if r.get("批次号") == batch_no and r.get("status") == "已确认":
                 return r
         return None
+
+    def register_seal_exception(self, packing_id: int, box_no: str, kind: str,
+                                operator: str = "") -> tuple[dict[str, Any] | None, str]:
+        """封口漏测/测得不合格的空态处置：为选定实际箱登记待验封口单。
+
+        没有测量（漏测登记）和测得不合格（不合格登记）分别登记；
+        同批其他正常箱不受影响，继续能用。
+        """
+        packing = store.find(self.MODULE, packing_id)
+        if packing is None:
+            return None, f"包装批 {packing_id} 不存在"
+
+        from app.services import service_for
+        seal_svc = service_for("seal_order")
+        if seal_svc is None:
+            return None, "待验封口单模块未注册"
+
+        entry, errors = seal_svc.create_entry({
+            "包装批号": packing.get("登记编号", str(packing_id)),
+            "packing_id": packing_id,
+            "批次号": packing.get("批次号", ""),
+            "箱号": str(box_no).strip(),
+            "登记类型": kind,
+            "负责人": operator,
+        })
+        if entry is None:
+            return None, "；".join(errors)
+
+        store.log_event(self.MODULE, packing_id, "register_seal_exception",
+                        {"box_no": str(box_no), "kind": kind,
+                         "seal_order_id": entry["id"]})
+        return entry, (f"已为箱 {box_no} 完成{kind}，"
+                       f"生成待验封口单 {entry.get('登记编号')}")

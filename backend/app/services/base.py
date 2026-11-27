@@ -73,7 +73,8 @@ class BaseModuleService:
                         "process_entry_id", "packing_id", "packing_name", "defect_ids",
                         "shipment_id", "shipment_no", "upstream_module", "upstream_id",
                         "fermentation_warning", "moisture_warning", "linked_defects",
-                        "audit_ref", "上游工序", "上游记录ID", "批次号", "登记编号",
+                        "audit_ref", "seal_order_id", "箱号", "绑定箱号",
+                        "上游工序", "上游记录ID", "批次号", "登记编号",
                         "序号"]
         for ef in extra_fields:
             if ef in values:

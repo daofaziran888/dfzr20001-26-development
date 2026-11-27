@@ -264,6 +264,15 @@ class TestDefectFreezeDownstream(unittest.TestCase):
             r["status"] = "已确认"
             r["有效期至"] = "2027-12-31"
 
+    def tearDown(self):
+        # 清理本测试产生的冻结，避免污染字母序靠后的其他测试
+        store._frozen.clear()
+        for mod in store.module_names():
+            for row in store.rows(mod):
+                if row.get("frozen"):
+                    row["frozen"] = False
+                    row.pop("freeze_reason", None)
+
     def test_defect_confirm_freezes_downstream_records(self):
         """确认不合格处置后，发现节点后的下游工序记录被冻结。"""
         batch_no = "BATCH-DEFECT-FREEZE"
@@ -492,6 +501,215 @@ class TestWeightAndMoistureRecalc(unittest.TestCase):
         if result:
             self.assertEqual(result["batch_no"], batch_no)
             self.assertIsNotNone(result["estimated_moisture_pct"])
+
+
+class TestSealOrderFlow(unittest.TestCase):
+    """测试9: 待验封口单——封口漏测空态处置、替补换箱与码段激活门禁。"""
+
+    def setUp(self):
+        # 激活门禁的检测报告/认证资质条件就绪
+        for r in store.rows("testing"):
+            r["status"] = "已确认"
+        for r in store.rows("certification"):
+            r["status"] = "已确认"
+            r["有效期至"] = "2027-12-31"
+        self.packing_svc = service_for("packing")
+        self.seal_svc = service_for("seal_order")
+        self.trace_svc = service_for("trace_code")
+        # 每个用例独立构造一个已确认包装批，箱占用按包装批隔离
+        self.packing, errors = self.packing_svc.create_entry({
+            "包装形式": "礼盒装",
+            "净含量": "250",
+            "标签文案": "封口测试批",
+            "封口方式": "热封",
+            "登记编号": f"PACK-SEAL-{id(self)}",
+        })
+        assert self.packing is not None, errors
+        self.packing["status"] = "已确认"
+        self.packing_no = self.packing["登记编号"]
+
+    def _confirmed_seal_order(self, box_no, kind):
+        """登记并确认一张待验封口单。"""
+        order, msg = self.packing_svc.register_seal_exception(
+            int(self.packing["id"]), box_no, kind, "包装员甲")
+        self.assertIsNotNone(order, msg)
+        entry, msg = self.seal_svc.run_action(int(order["id"]), "登记封口")
+        self.assertIsNotNone(entry, msg)
+        self.assertEqual(entry["status"], "已确认")
+        return entry
+
+    def test_missed_and_unqualified_registered_separately(self):
+        """没有测量和测得不合格分别登记，同批正常箱继续能用。"""
+        # 箱3漏测（没有测量）→ 待验
+        order_a = self._confirmed_seal_order("3", "漏测登记")
+        self.assertEqual(order_a["登记类型"], "漏测登记")
+        self.assertEqual(order_a["验收状态"], "待验")
+        self.assertEqual(order_a["原始箱号"], "3")
+
+        # 箱5测得不合格 → 分别登记为不合格
+        order_b = self._confirmed_seal_order("5", "不合格登记")
+        self.assertEqual(order_b["登记类型"], "不合格登记")
+        self.assertEqual(order_b["验收状态"], "不合格")
+
+        # 同批其他正常箱继续能用
+        self.assertEqual(self.seal_svc.box_acceptance(self.packing_no, "1"), "合格")
+        self.assertEqual(self.seal_svc.box_acceptance(self.packing_no, "3"), "待验")
+        self.assertEqual(self.seal_svc.box_acceptance(self.packing_no, "5"), "不合格")
+
+        # 一张待验封口单只对应一个选定的实际箱：箱3重复登记被拒
+        dup, msg = self.packing_svc.register_seal_exception(
+            int(self.packing["id"]), "3", "漏测登记")
+        self.assertIsNone(dup)
+        self.assertIn("待验封口单", msg)
+
+    def test_activation_requires_valid_seal_order(self):
+        """激活必须关联有效待验封口单，并按该箱验收状态判断能否启用。"""
+        order_a = self._confirmed_seal_order("3", "漏测登记")
+
+        # 未关联待验封口单的激活请求被拒
+        t1, errors = self.trace_svc.create_entry({
+            "起始码号": "900001", "结束码号": "900100",
+            "箱号": "3", "登记编号": f"TRAC-N1-{id(self)}",
+        })
+        self.assertIsNotNone(t1, errors)
+        t1["status"] = "待确认"
+        entry, msg = self.trace_svc.run_action(int(t1["id"]), "激活码段")
+        self.assertIsNone(entry)
+        self.assertIn("待验封口单", msg)
+
+        # 关联了单但箱验收状态为待验，不能启用
+        t2, errors = self.trace_svc.create_entry({
+            "起始码号": "900101", "结束码号": "900200",
+            "箱号": "3", "seal_order_id": order_a["id"],
+            "登记编号": f"TRAC-N2-{id(self)}",
+        })
+        self.assertIsNotNone(t2, errors)
+        t2["status"] = "待确认"
+        entry, msg = self.trace_svc.run_action(int(t2["id"]), "激活码段")
+        self.assertIsNone(entry)
+        self.assertIn("待验", msg)
+
+        # 设备补报合格 → 验收状态转合格 → 激活放行并绑定实际箱
+        order, msg = self.seal_svc.report_measurement(int(order_a["id"]), "合格")
+        self.assertIsNotNone(order, msg)
+        self.assertEqual(order["验收状态"], "合格")
+        entry, msg = self.trace_svc.run_action(int(t2["id"]), "激活码段")
+        self.assertIsNotNone(entry, msg)
+        self.assertEqual(entry["绑定箱号"], "3")
+        self.assertEqual(entry["包装批号"], self.packing_no)
+        # 封口凭据回写关联码段
+        self.assertEqual(store.find("seal_order", int(order_a["id"]))["关联码段"],
+                         entry["登记编号"])
+
+    def test_substitute_rebind_and_bidirectional_trace(self):
+        """替补换箱主场景：同组码只跟一个实物箱，漏测过程两边可查回。"""
+        # 1. 箱3漏测 → 待验封口单A
+        order_a = self._confirmed_seal_order("3", "漏测登记")
+        oid = int(order_a["id"])
+
+        # 2. 同一张单已有两笔替补处理：3→2，补报3合格后又换回 2→3
+        entry, msg = self.seal_svc.substitute_box(oid, "2", "包装员乙")
+        self.assertIsNotNone(entry, msg)
+        self.seal_svc.report_measurement(oid, "合格", box_no="3")
+        entry, msg = self.seal_svc.substitute_box(oid, "3", "包装员乙")
+        self.assertIsNotNone(entry, msg)
+        order = store.find("seal_order", oid)
+        self.assertEqual(len(order["替补记录"]), 2)
+        self.assertEqual(order["箱号"], "3")
+
+        # 3. 包装员把漏测的3号箱换成已验合格的4号箱（第三笔替补）
+        entry, msg = self.seal_svc.substitute_box(oid, "4", "包装员甲")
+        self.assertIsNotNone(entry, msg)
+        order = store.find("seal_order", oid)
+        self.assertEqual(order["箱号"], "4")
+        self.assertEqual(order["验收状态"], "合格")
+        self.assertEqual(len(order["替补记录"]), 3)
+
+        # 4. 原来设备补报3号箱也合格：恢复原箱资格，但已办替补不回退
+        order, msg = self.seal_svc.report_measurement(oid, "合格", box_no="3")
+        self.assertEqual(order["原箱验收状态"], "合格")
+        self.assertEqual(order["箱号"], "4")
+        self.assertEqual(self.seal_svc.box_acceptance(self.packing_no, "3"), "合格")
+
+        # 5. 同时提交原箱和替用箱的激活请求（同一组码两条待决请求）
+        code_range = {"起始码号": "800001", "结束码号": "800100"}
+        t_orig, errors = self.trace_svc.create_entry({
+            **code_range, "箱号": "3", "seal_order_id": oid,
+            "登记编号": f"TRAC-ORIG-{id(self)}",
+        })
+        self.assertIsNotNone(t_orig, errors)
+        t_sub, errors = self.trace_svc.create_entry({
+            **code_range, "箱号": "4", "seal_order_id": oid,
+            "登记编号": f"TRAC-SUB-{id(self)}",
+        })
+        self.assertIsNotNone(t_sub, errors)
+        t_orig["status"] = "待确认"
+        t_sub["status"] = "待确认"
+
+        # 替用箱请求符合当前实际箱 → 激活成功，码组绑定箱4
+        e_sub, msg = self.trace_svc.run_action(int(t_sub["id"]), "激活码段")
+        self.assertIsNotNone(e_sub, msg)
+        self.assertEqual(e_sub["绑定箱号"], "4")
+        # 原箱请求：箱范围与当前实际箱不符，且同组码已占用 → 拒绝
+        e_orig, msg = self.trace_svc.run_action(int(t_orig["id"]), "激活码段")
+        self.assertIsNone(e_orig)
+        self.assertTrue("箱" in msg)
+
+        # 6. 重复填写测量结果不能额外激活一码
+        confirmed_before = len([r for r in store.rows("trace_code")
+                                if r.get("status") == "已确认"])
+        hist_len = len(store.find("seal_order", oid)["测量历史"])
+        self.seal_svc.report_measurement(oid, "合格", box_no="3")  # 重复填写
+        self.seal_svc.report_measurement(oid, "合格", box_no="3", request_id="rep-1")
+        self.seal_svc.report_measurement(oid, "合格", box_no="3", request_id="rep-1")
+        order = store.find("seal_order", oid)
+        self.assertEqual(len(order["测量历史"]), hist_len)
+        confirmed_after = len([r for r in store.rows("trace_code")
+                               if r.get("status") == "已确认"])
+        self.assertEqual(confirmed_before, confirmed_after)
+
+        # 7. 重新打开包装状态：已确认包装批退回待确认，码箱绑定不变
+        p_entry, msg = self.packing_svc.run_action(int(self.packing["id"]), "提交确认")
+        self.assertIsNotNone(p_entry, msg)
+        self.assertEqual(p_entry["status"], "待确认")
+        t_sub_now = store.find("trace_code", int(t_sub["id"]))
+        self.assertEqual(t_sub_now["status"], "已确认")
+        self.assertEqual(t_sub_now["绑定箱号"], "4")
+        self.assertEqual(store.find("seal_order", oid)["箱号"], "4")
+
+        # 8. 双向追溯：顺历史查原始漏测与真正启用的箱；从两边查回
+        history = self.seal_svc.trace_seal_history(oid)
+        self.assertEqual(history["原始箱号"], "3")
+        self.assertEqual(history["当前箱号"], "4")
+        self.assertEqual(len(history["替补记录"]), 3)
+        self.assertEqual(history["绑定码段"][0]["绑定箱号"], "4")
+        # 从原箱3查回：原始漏测单 + 真正启用的箱4
+        box3 = self.seal_svc.trace_box_history(self.packing_no, "3")
+        self.assertTrue(any(o["order_id"] == oid for o in box3["涉及单据"]))
+        order_side = [o for o in box3["涉及单据"] if o["order_id"] == oid][0]
+        self.assertIn("原始漏测箱", order_side["角色"])
+        self.assertEqual(order_side["当前箱号"], "4")
+        # 从替用箱4查回：它是该单当前有效箱
+        box4 = self.seal_svc.trace_box_history(self.packing_no, "4")
+        self.assertTrue(any("当前有效箱" in o["角色"] for o in box4["涉及单据"]))
+
+        # 9. 同一组码只确认一个实物；其余箱保留各自原有码段和资格
+        # 箱3补测合格后重新走完整流程，激活属于自己的另一组码
+        order_c = self._confirmed_seal_order("3", "漏测登记")
+        self.seal_svc.report_measurement(int(order_c["id"]), "合格")
+        t3, errors = self.trace_svc.create_entry({
+            "起始码号": "800201", "结束码号": "800300",
+            "箱号": "3", "seal_order_id": order_c["id"],
+            "登记编号": f"TRAC-BOX3-{id(self)}",
+        })
+        self.assertIsNotNone(t3, errors)
+        t3["status"] = "待确认"
+        e3, msg = self.trace_svc.run_action(int(t3["id"]), "激活码段")
+        self.assertIsNotNone(e3, msg)
+        self.assertEqual(e3["绑定箱号"], "3")
+        # 箱4的码组仍归箱4，互不影响
+        self.assertEqual(store.find("trace_code", int(t_sub["id"]))["绑定箱号"], "4")
+        self.assertEqual(store.find("trace_code", int(t3["id"]))["绑定箱号"], "3")
 
 
 if __name__ == "__main__":

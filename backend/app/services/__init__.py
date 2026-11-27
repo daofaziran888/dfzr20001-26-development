@@ -12,6 +12,7 @@ from app.services.drying import DryingService
 from app.services.grading import GradingService
 from app.services.blending import BlendingService
 from app.services.packing import PackingService
+from app.services.seal_order import SealOrderService
 from app.services.storage import StorageService
 from app.services.testing import TestingService
 from app.services.certification import CertificationService
@@ -32,6 +33,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "grading": GradingService(),
     "blending": BlendingService(),
     "packing": PackingService(),
+    "seal_order": SealOrderService(),
     "storage": StorageService(),
     "testing": TestingService(),
     "certification": CertificationService(),

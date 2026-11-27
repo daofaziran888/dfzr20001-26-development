@@ -29,10 +29,13 @@ class TraceCodeService(BaseModuleService):
             except (ValueError, IndexError):
                 pass
 
-        # 码号范围重叠检查
+        # 码号范围重叠检查：仅已激活（已确认）的码段占用范围；
+        # 待决的激活请求允许同组码并存提交，激活时再由封口凭据与唯一绑定裁决
         existing = store.rows(self.MODULE)
         for r in existing:
             if r.get("id") == values.get("id"):
+                continue
+            if r.get("status") != "已确认":
                 continue
             es = str(r.get("起始码号", ""))
             ee = str(r.get("结束码号", ""))
@@ -73,7 +76,59 @@ class TraceCodeService(BaseModuleService):
                             blend = store.find("blending", n["entry_id"])
                             if blend and blend.get("status") != "已确认":
                                 return False, "该批次的拼配配方尚未确认，不能激活溯源码段"
+
+            # ── 封口凭据门禁：激活请求必须关联待验封口单 ──
+            order_id = entry.get("seal_order_id")
+            if order_id is None or str(order_id).strip() == "":
+                return False, "激活请求必须关联待验封口单"
+            order = store.find("seal_order", int(order_id))
+            if order is None or order.get("status") == "已撤回":
+                return False, "关联的待验封口单不存在或已撤回，无有效封口凭据"
+            if order.get("status") != "已确认":
+                return False, "关联的待验封口单尚未确认生效，无有效封口凭据"
+
+            # 按该箱验收状态判断能否启用
+            acceptance = order.get("验收状态", "待验")
+            if acceptance != "合格":
+                return False, f"箱 {order.get('箱号')} 验收状态为「{acceptance}」，不能启用码段"
+
+            # 核对准确箱范围：码段声明的箱必须等于该单当前实际箱
+            declared_box = str(entry.get("箱号", "")).strip()
+            current_box = str(order.get("箱号", "")).strip()
+            if not declared_box or declared_box != current_box:
+                return False, (f"码段箱范围（箱{declared_box or '未填'}）与待验封口单"
+                               f"当前实际箱（箱{current_box}）不符")
+
+            # 同一组码只确认符合实际业务的一个实物：
+            # 不能分给原箱又分给临时替换箱，也不能重复激活
+            for r in store.rows(self.MODULE):
+                if r.get("id") == entry.get("id") or r.get("status") != "已确认":
+                    continue
+                if self._same_code_group(r, entry):
+                    return False, (f"同一组码已绑定箱 {r.get('绑定箱号')}"
+                                   f"（{r.get('登记编号')}），不能分给原箱又分给临时替换箱")
+
+            # 门禁通过：码段绑定该单当前实际箱，回写封口凭据
+            entry["绑定箱号"] = current_box
+            entry["包装批号"] = order.get("包装批号")
+            order["关联码段"] = entry.get("登记编号")
+            store.log_event(self.MODULE, int(entry["id"]), "bind_box",
+                            {"box_no": current_box, "seal_order_id": int(order_id)})
         return True, None
+
+    @staticmethod
+    def _norm_code(val: Any) -> Any:
+        """码号规范化：取 '-' 后数字部分，无法解析时返回原串。"""
+        s = str(val or "").strip()
+        try:
+            return int(s.split("-")[-1]) if "-" in s else int(s)
+        except (ValueError, IndexError):
+            return s
+
+    def _same_code_group(self, a: dict[str, Any], b: dict[str, Any]) -> bool:
+        """判断两条码段记录是否为同一组码（起止码号都相同）。"""
+        return (self._norm_code(a.get("起始码号")) == self._norm_code(b.get("起始码号"))
+                and self._norm_code(a.get("结束码号")) == self._norm_code(b.get("结束码号")))
 
     def _get_service(self, name: str):
         from app.services import service_for
